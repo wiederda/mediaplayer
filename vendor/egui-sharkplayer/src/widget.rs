@@ -65,6 +65,7 @@ macro_rules! info_props {
 pub trait ControlsIconProvider {
     fn play(&self) -> WidgetText { "▶".into() }
     fn pause(&self) -> WidgetText { "⏸".into() }
+    fn stop(&self) -> WidgetText { "■".into() }
     fn skip_backward(&self) -> WidgetText { "<<".into() }
     fn skip_forward(&self) -> WidgetText { ">>".into() }
     fn info(&self) -> WidgetText { "i".into() }
@@ -183,6 +184,7 @@ struct UiState {
 #[must_use]
 pub struct SharkPlayer<'a, P: ControlsIconProvider = DefaultControlsIconProvider> {
     backend:            &'a mut PlayerState,
+    stop_requested:     Option<&'a std::cell::Cell<bool>>,
     icons:              P,
     sizing:             Option<Sizing>,
     bar_height:         f32,
@@ -210,6 +212,7 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
     pub fn new_with_icons(backend: &'a mut PlayerState, icons: P) -> Self {
         Self {
             backend,
+            stop_requested: None,
             icons,
             sizing: None,
             bar_height: 40.0,
@@ -227,6 +230,12 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
 
     pub fn keybindings(mut self, keybindings: Keybinds) -> Self {
         self.keybinds = keybindings;
+        self
+    }
+
+    /// Show a stop button and notify the caller when it is pressed.
+    pub fn stop_requested(mut self, requested: &'a std::cell::Cell<bool>) -> Self {
+        self.stop_requested = Some(requested);
         self
     }
 
@@ -425,7 +434,7 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
     }
 
     fn action_seek_back(&self, current_time: &mut f64) {
-        *current_time = (*current_time - self.skip_seconds).min(0.);
+        *current_time = (*current_time - self.skip_seconds).max(0.);
         if let Err(e) = self.backend.seek_relative(-self.skip_seconds) {
             (self.on_error)(Error::new(e, ErrorCause::SeekBack(self.skip_seconds)));
         }
@@ -688,6 +697,14 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         self.playback_toggle_button(ui, current_time, duration);
+                        if let Some(requested) = self.stop_requested
+                            && ui.button(self.icons.stop()).on_hover_text("Stopp").clicked()
+                        {
+                            requested.set(true);
+                            if ui_state.fullscreen {
+                                Self::toggle_fullscreen(ui, ui_state, player_id);
+                            }
+                        }
                         self.skip_buttons(ui, &mut current_time);
                         self.volume_control(ui, ui_state);
                         Self::time_label(ui, current_time, duration);

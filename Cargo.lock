@@ -1583,12 +1583,13 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mediaplayer"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "eframe",
  "egui-sharkplayer",
  "raw-window-handle",
  "rfd",
+ "rust-core-explorer",
  "serde_json",
 ]
 
@@ -2389,6 +2390,10 @@ dependencies = [
  "web-sys",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "rust-core-explorer"
+version = "0.1.2"
 
 [[package]]
 name = "rustc-hash"

@@ -18,6 +18,10 @@ Ein neuer MediaPlayer in Rust für Windows x64 und Linux x64.
   - Windows 10/11 speichert die Standard-App je Dateiendung in `UserChoice` und verlangt für eine Änderung eine Bestätigung. Kennt Windows bereits eine andere Standard-App, öffnet die Schaltfläche **Windows-Standard-Apps öffnen…** die passende Einstellungsseite.
   - Dateien, die per „Öffnen mit“, als Standardplayer oder über eine Verknüpfung übergeben werden, startet der MediaPlayer direkt aus der Kommandozeile.
 
+Die Explorer-Integration verwendet `rust-core-explorer` aus dem benachbarten
+Repository `../rust-core`. Beide Repositories müssen für den lokalen Build
+nebeneinander liegen.
+
 ## Voraussetzungen
 
 - Rust (stable) mit Cargo

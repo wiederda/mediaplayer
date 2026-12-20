@@ -638,9 +638,15 @@ impl MediaPlayerApp {
     fn save_resume_position_if_due(&mut self) {
         if self.last_resume_save.elapsed() < std::time::Duration::from_secs(5) { return; }
         self.last_resume_save = std::time::Instant::now();
-        if self.resume_prompt.is_none() {
+        if self.resume_prompt.is_none()
+            && let Some(MediaSource::File(path)) = self.loaded_source.as_ref()
+        {
+            let key = path.to_string_lossy().into_owned();
+            let previous = self.resume_positions.get(&key).copied();
             self.capture_current_resume_position();
-            save_resume_positions(&self.resume_positions);
+            if self.resume_positions.get(&key).copied() != previous {
+                save_resume_positions(&self.resume_positions);
+            }
         }
     }
 
@@ -1323,6 +1329,10 @@ impl MediaPlayerApp {
     }
 
     fn clear_playlist(&mut self) {
+        self.capture_current_resume_position();
+        save_resume_positions(&self.resume_positions);
+        if let Some(player) = self.player.as_ref() { let _ = player.stop(); }
+        if let Some(cd_player) = self.cd_player.as_mut() { let _ = cd_player.stop(); }
         self.playlist.clear();
         self.duplicate_prompt = None;
         self.selected = None;
@@ -1341,6 +1351,39 @@ impl MediaPlayerApp {
         self.chapter_options.clear();
         self.selected_chapter = None;
         self.status_message = Some("Playlist geleert".into());
+    }
+
+    fn stop_playback(&mut self) {
+        let result = if let Some(cd_player) = self.cd_player.as_mut() {
+            cd_player.stop()
+        } else if let Some(player) = self.player.as_ref() {
+            player.stop().map_err(|error| error.to_string())
+        } else {
+            return;
+        };
+        if let Err(error) = result {
+            self.status_message = Some(format!("Wiedergabe konnte nicht gestoppt werden: {error}"));
+            return;
+        }
+        if let Some(MediaSource::File(path)) = self.loaded_source.as_ref() {
+            self.resume_positions.remove(&path.to_string_lossy().into_owned());
+            save_resume_positions(&self.resume_positions);
+        }
+        self.resume_prompt = None;
+        self.loaded_source = None;
+        self.load_pending = false;
+        self.cd_player = None;
+        self.cd_status = None;
+        self.audio_track_options.clear();
+        self.selected_audio_track = None;
+        self.subtitle_track_options.clear();
+        self.selected_subtitle_track = None;
+        self.disc_title_options.clear();
+        self.selected_disc_title = None;
+        self.chapter_options.clear();
+        self.selected_chapter = None;
+        // Keep the requested source so the next UI frame does not reload it.
+        self.status_message = None;
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -1744,10 +1787,12 @@ impl MediaPlayerApp {
                     self.draw_cd_player(ui);
                 } else if self.loaded_source.is_some() {
                     if let Some(player) = self.player.as_mut() {
-                        let response = ui.add(SharkPlayer::new(player).bar_height(48.0).skip_seconds(10.0));
+                        let stop_requested = std::cell::Cell::new(false);
+                        let response = ui.add(SharkPlayer::new(player).bar_height(48.0).skip_seconds(10.0).stop_requested(&stop_requested));
                         if self.loaded_source.as_ref().is_some_and(MediaSource::is_disc) {
                             Self::forward_dvd_pointer(ui.ctx(), response.rect, player);
                         }
+                        if stop_requested.get() { self.stop_playback(); }
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
@@ -1766,6 +1811,12 @@ impl MediaPlayerApp {
                                 ui.label(egui::RichText::new(error).size(13.0).color(theme::TEXT_MUTED));
                             } else {
                                 ui.label(egui::RichText::new("Wähle einen Titel aus der Playlist oder füge Medien hinzu.").size(15.0).color(theme::TEXT_MUTED));
+                                if self.requested_source.is_some() {
+                                    ui.add_space(12.0);
+                                    if ui.button("▶  Wiedergabe starten").clicked() {
+                                        self.requested_source = None;
+                                    }
+                                }
                             }
                         });
                     });

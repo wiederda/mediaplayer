@@ -184,6 +184,32 @@ fn playback_settings_file() -> Option<PathBuf> {
     resume_positions_file().and_then(|path| path.parent().map(|parent| parent.join("settings.json")))
 }
 
+fn window_size_file() -> Option<PathBuf> {
+    resume_positions_file().and_then(|path| path.parent().map(|parent| parent.join("window-size.json")))
+}
+
+pub fn load_window_geometry() -> ([f32; 2], Option<[f32; 2]>) {
+    let Some(path) = window_size_file() else { return ([1100.0, 720.0], None); };
+    let Ok(data) = std::fs::read(path) else { return ([1100.0, 720.0], None); };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else { return ([1100.0, 720.0], None); };
+    let size = value.get("size").and_then(|value| serde_json::from_value::<[f32; 2]>(value.clone()).ok())
+        // Accept the previous size-only format so existing installations keep their saved size.
+        .or_else(|| serde_json::from_value::<[f32; 2]>(value.clone()).ok());
+    let position = value.get("position").and_then(|value| serde_json::from_value::<[f32; 2]>(value.clone()).ok())
+        .filter(|position| position.iter().all(|value| value.is_finite() && value.abs() <= 50_000.0));
+    let size = size.filter(|size| size.iter().all(|value| value.is_finite()) && size[0] >= 760.0 && size[1] >= 480.0)
+        .unwrap_or([1100.0, 720.0]);
+    (size, position)
+}
+
+fn save_window_geometry(size: [f32; 2], position: Option<[f32; 2]>) {
+    let Some(path) = window_size_file() else { return; };
+    let Some(parent) = path.parent() else { return; };
+    if std::fs::create_dir_all(parent).is_err() { return; }
+    let value = serde_json::json!({ "size": size, "position": position });
+    if let Ok(data) = serde_json::to_vec(&value) { let _ = std::fs::write(path, data); }
+}
+
 fn load_playback_settings() -> PlaybackSettings {
     let mut settings = PlaybackSettings::default();
     let Some(path) = playback_settings_file() else { return settings; };
@@ -258,6 +284,11 @@ pub struct MediaPlayerApp {
     resume_positions: HashMap<String, f64>,
     resume_prompt: Option<ResumePrompt>,
     last_resume_save: std::time::Instant,
+    window_size: [f32; 2],
+    saved_window_size: [f32; 2],
+    window_position: Option<[f32; 2]>,
+    saved_window_position: Option<[f32; 2]>,
+    last_window_resize: std::time::Instant,
     rip_window: Arc<Mutex<ripper::RipWindow>>,
 }
 
@@ -271,6 +302,7 @@ impl MediaPlayerApp {
             Err(error) => (None, Some(error.to_string())),
         };
 
+        let (window_size, window_position) = load_window_geometry();
         Self {
             player,
             player_error,
@@ -304,6 +336,11 @@ impl MediaPlayerApp {
             resume_positions: load_resume_positions(),
             resume_prompt: None,
             last_resume_save: std::time::Instant::now(),
+            window_size,
+            saved_window_size: window_size,
+            window_position,
+            saved_window_position: window_position,
+            last_window_resize: std::time::Instant::now(),
             rip_window: Arc::new(Mutex::new(ripper::RipWindow::new())),
         }
     }
@@ -543,6 +580,43 @@ impl MediaPlayerApp {
         if self.resume_prompt.is_none() {
             self.capture_current_resume_position();
             save_resume_positions(&self.resume_positions);
+        }
+    }
+
+    fn save_window_size_if_due(&mut self, ctx: &egui::Context) {
+        let viewport = ctx.input(|input| input.viewport().clone());
+        if viewport.fullscreen == Some(true) || viewport.maximized == Some(true) || viewport.minimized == Some(true) {
+            return;
+        }
+        let Some(rect) = viewport.inner_rect else { return; };
+        let size = [rect.width(), rect.height()];
+        if !size.iter().all(|value| value.is_finite()) || size[0] < 760.0 || size[1] < 480.0 {
+            return;
+        }
+        let mut geometry_changed = false;
+        if let Some(rect) = viewport.outer_rect {
+            let position = [rect.min.x, rect.min.y];
+            if position.iter().all(|value| value.is_finite() && value.abs() <= 50_000.0)
+                && self.window_position.is_none_or(|previous| {
+                    (position[0] - previous[0]).abs() >= 1.0 || (position[1] - previous[1]).abs() >= 1.0
+                })
+            {
+                self.window_position = Some(position);
+                geometry_changed = true;
+            }
+        }
+        if (size[0] - self.window_size[0]).abs() >= 1.0 || (size[1] - self.window_size[1]).abs() >= 1.0 {
+            self.window_size = size;
+            geometry_changed = true;
+        }
+        if geometry_changed {
+            self.last_window_resize = std::time::Instant::now();
+        } else if (self.window_size != self.saved_window_size || self.window_position != self.saved_window_position)
+            && self.last_window_resize.elapsed() >= std::time::Duration::from_millis(750)
+        {
+            self.saved_window_size = self.window_size;
+            self.saved_window_position = self.window_position;
+            save_window_geometry(self.window_size, self.window_position);
         }
     }
 
@@ -1770,6 +1844,7 @@ fn draw_cd_panel(ui: &mut egui::Ui, cd_player: &cd::AudioCd, status: Option<&cd:
 impl eframe::App for MediaPlayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.save_window_size_if_due(&ctx);
         self.handle_dropped_files(&ctx);
         self.play_selected();
         self.poll_load_status(&ctx);
@@ -1794,6 +1869,7 @@ impl eframe::App for MediaPlayerApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.capture_current_resume_position();
         save_resume_positions(&self.resume_positions);
+        save_window_geometry(self.window_size, self.window_position);
         self.cd_player = None;
         if let Ok(window) = self.rip_window.lock() {
             window.cancel_on_exit();

@@ -724,6 +724,19 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
         if !self.backend.paused().unwrap_or(true) {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
+        let controls_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x, rect.max.y - self.bar_height),
+            rect.max,
+        );
+        if ui_state.fullscreen
+            && !ui_state.show_info
+            && player_response.clicked_by(egui::PointerButton::Primary)
+            && player_response
+                .interact_pointer_pos()
+                .is_some_and(|position| !controls_rect.contains(position))
+        {
+            self.action_toggle_payback(ui, current_time, duration);
+        }
         self.handle_keybinds(
             ui,
             &player_response,
@@ -759,10 +772,6 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
             // unless the pointer is moving over the lower controls area.
             let pointer_idle = ui_state.last_pointer_motion
                 .is_some_and(|(last_motion, _)| last_motion.elapsed() >= Duration::from_secs(2));
-            let controls_rect = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x, rect.max.y - self.bar_height),
-                rect.max,
-            );
             let pointer_over_controls = ui.pointer_hover_pos()
                 .is_some_and(|position| controls_rect.contains(position));
             let show_controls = is_paused || !ui_state.fullscreen || (pointer_over_controls && !pointer_idle);

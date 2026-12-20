@@ -11,6 +11,12 @@ Ein neuer MediaPlayer in Rust für Windows x64 und Linux x64.
   - **Audio-CD-Auslesen**: eigenes Fenster "Audio-CD auslesen" – Erkennung der Audio-CD, CD-Text (Interpret, Album, Track), Trackliste mit Auswahlmöglichkeiten, Bitratenauswahl (192/256/320 kbit/s), Zielordnerauswahl, **CD auslesen**-Schaltfläche, Fortschrittsanzeige, Abbrechen.
   - Windows: Wiedergabe über die Windows-MCI-Schnittstelle (kein libcdio erforderlich)
   - Linux/macOS: Wiedergabe über `cdda://`; libmpv muss dafür mit libcdio-Unterstützung (cdda://).
+- Explorer-Integration unter Windows (in den Einstellungen getrennt ein-/ausschaltbar):
+  - **„Öffnen mit“**: MediaPlayer wird für die unterstützten Dateiendungen im Explorer-Menü „Öffnen mit“ angeboten.
+  - **Standardplayer**: MediaPlayer wird als Standard-App für Mediendateien (außer ISO) eingetragen. Die bisherigen Zuordnungen werden gesichert und beim Abschalten wiederhergestellt.
+  - Die Einträge liegen ausschließlich unter `HKEY_CURRENT_USER\Software\Classes` (keine Administratorrechte nötig).
+  - Windows 10/11 speichert die Standard-App je Dateiendung in `UserChoice` und verlangt für eine Änderung eine Bestätigung. Kennt Windows bereits eine andere Standard-App, öffnet die Schaltfläche **Windows-Standard-Apps öffnen…** die passende Einstellungsseite.
+  - Dateien, die per „Öffnen mit“, als Standardplayer oder über eine Verknüpfung übergeben werden, startet der MediaPlayer direkt aus der Kommandozeile.
 
 ## Voraussetzungen
 

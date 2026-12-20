@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use crate::cd;
 use crate::icons::{self, Icon, IconButton};
 use crate::ripper;
+use crate::shell;
 use crate::theme;
 
-const MEDIA_EXTENSIONS: &[&str] = &[
+pub(crate) const MEDIA_EXTENSIONS: &[&str] = &[
     "mp3", "mp4", "mkv", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma", "avi",
     "mov", "webm", "mpeg", "mpg", "wmv", "m4v", "iso",
 ];
@@ -168,19 +169,29 @@ fn save_resume_positions(positions: &HashMap<String, f64>) {
 }
 
 #[derive(Clone)]
-struct PlaybackSettings {
+struct Settings {
     audio_language: String,
     subtitles_enabled: bool,
     subtitle_language: String,
+    /// MediaPlayer im Explorer unter „Öffnen mit“ anbieten.
+    explorer_open_with: bool,
+    /// MediaPlayer als Standardplayer für Mediendateien eintragen.
+    default_player: bool,
 }
 
-impl Default for PlaybackSettings {
+impl Default for Settings {
     fn default() -> Self {
-        Self { audio_language: "de,en".into(), subtitles_enabled: false, subtitle_language: "de,en".into() }
+        Self {
+            audio_language: "de,en".into(),
+            subtitles_enabled: false,
+            subtitle_language: "de,en".into(),
+            explorer_open_with: false,
+            default_player: false,
+        }
     }
 }
 
-fn playback_settings_file() -> Option<PathBuf> {
+fn settings_file() -> Option<PathBuf> {
     resume_positions_file().and_then(|path| path.parent().map(|parent| parent.join("settings.json")))
 }
 
@@ -210,25 +221,36 @@ fn save_window_geometry(size: [f32; 2], position: Option<[f32; 2]>) {
     if let Ok(data) = serde_json::to_vec(&value) { let _ = std::fs::write(path, data); }
 }
 
-fn load_playback_settings() -> PlaybackSettings {
-    let mut settings = PlaybackSettings::default();
-    let Some(path) = playback_settings_file() else { return settings; };
-    let Ok(data) = std::fs::read(path) else { return settings; };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else { return settings; };
+fn load_settings() -> (Settings, shell::AssociationBackup) {
+    let mut settings = Settings::default();
+    let mut backup = shell::AssociationBackup::default();
+    let Some(path) = settings_file() else { return (settings, backup); };
+    let Ok(data) = std::fs::read(path) else { return (settings, backup); };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else { return (settings, backup); };
     if let Some(language) = value.get("audio_language").and_then(|v| v.as_str()) { settings.audio_language = language.to_string(); }
     if let Some(enabled) = value.get("subtitles_enabled").and_then(|v| v.as_bool()) { settings.subtitles_enabled = enabled; }
     if let Some(language) = value.get("subtitle_language").and_then(|v| v.as_str()) { settings.subtitle_language = language.to_string(); }
-    settings
+    if let Some(enabled) = value.get("explorer_open_with").and_then(|v| v.as_bool()) { settings.explorer_open_with = enabled; }
+    if let Some(enabled) = value.get("default_player").and_then(|v| v.as_bool()) { settings.default_player = enabled; }
+    if let Some(map) = value.get("association_backup").and_then(|v| v.as_object()) {
+        for (extension, previous) in map {
+            backup.insert(extension.clone(), previous.as_str().map(str::to_string));
+        }
+    }
+    (settings, backup)
 }
 
-fn save_playback_settings(settings: &PlaybackSettings) {
-    let Some(path) = playback_settings_file() else { return; };
+fn save_settings(settings: &Settings, backup: &shell::AssociationBackup) {
+    let Some(path) = settings_file() else { return; };
     let Some(parent) = path.parent() else { return; };
     if std::fs::create_dir_all(parent).is_err() { return; }
     let value = serde_json::json!({
         "audio_language": settings.audio_language,
         "subtitles_enabled": settings.subtitles_enabled,
         "subtitle_language": settings.subtitle_language,
+        "explorer_open_with": settings.explorer_open_with,
+        "default_player": settings.default_player,
+        "association_backup": backup,
     });
     if let Ok(data) = serde_json::to_vec_pretty(&value) { let _ = std::fs::write(path, data); }
 }
@@ -276,7 +298,8 @@ pub struct MediaPlayerApp {
     cd_last_poll: std::time::Instant,
     status_message: Option<String>,
     settings_open: bool,
-    playback_settings: PlaybackSettings,
+    settings: Settings,
+    association_backup: shell::AssociationBackup,
     duplicate_prompt: Option<DuplicatePrompt>,
     playlist_drag_press: Option<(usize, std::time::Instant)>,
     playlist_drag_activated: Option<usize>,
@@ -293,7 +316,7 @@ pub struct MediaPlayerApp {
 }
 
 impl MediaPlayerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_files: Vec<PathBuf>) -> Self {
         theme::install(&cc.egui_ctx);
         crate::platform::enable_dark_titlebar(cc);
 
@@ -303,7 +326,8 @@ impl MediaPlayerApp {
         };
 
         let (window_size, window_position) = load_window_geometry();
-        Self {
+        let (settings, association_backup) = load_settings();
+        let mut app = Self {
             player,
             player_error,
             playlist_visible: true,
@@ -328,7 +352,8 @@ impl MediaPlayerApp {
             cd_last_poll: std::time::Instant::now(),
             status_message: None,
             settings_open: false,
-            playback_settings: load_playback_settings(),
+            settings,
+            association_backup,
             duplicate_prompt: None,
             playlist_drag_press: None,
             playlist_drag_activated: None,
@@ -342,6 +367,42 @@ impl MediaPlayerApp {
             saved_window_position: window_position,
             last_window_resize: std::time::Instant::now(),
             rip_window: Arc::new(Mutex::new(ripper::RipWindow::new())),
+        };
+        // Registrierung beim Start abgleichen, damit z. B. ein verschobener Programmordner aktualisiert wird.
+        app.sync_shell_integration(false);
+        if !initial_files.is_empty() {
+            app.prepare_files(initial_files, true);
+        }
+        app
+    }
+
+    /// Gleicht die Explorer-Registrierung mit den Einstellungen ab.
+    /// `report` gibt eine Rückmeldung im Statusbereich aus (beim Umschalten in den Einstellungen).
+    fn sync_shell_integration(&mut self, report: bool) {
+        let mut backup = self.association_backup.clone();
+        let result = shell::sync(self.settings.explorer_open_with, self.settings.default_player, &mut backup);
+        if backup != self.association_backup {
+            self.association_backup = backup;
+            save_settings(&self.settings, &self.association_backup);
+        }
+        match result {
+            Ok(()) if !report => {}
+            Ok(()) if !self.settings.explorer_open_with && !self.settings.default_player => {
+                self.status_message = Some("Explorer-Integration entfernt".into());
+            }
+            Ok(()) if self.settings.default_player => {
+                let conflicts = shell::conflicting_user_choices();
+                self.status_message = Some(if conflicts.is_empty() {
+                    "MediaPlayer ist als Standardplayer eingetragen".into()
+                } else {
+                    format!(
+                        "Windows verwendet für {} Endung(en) bereits eine andere Standard-App. Bitte in den Windows-Einstellungen unter „Standard-Apps“ bestätigen.",
+                        conflicts.len()
+                    )
+                });
+            }
+            Ok(()) => self.status_message = Some("MediaPlayer steht im Explorer unter „Öffnen mit“ zur Verfügung".into()),
+            Err(error) => self.status_message = Some(format!("Explorer-Integration: {error}")),
         }
     }
 
@@ -843,9 +904,9 @@ impl MediaPlayerApp {
         // libmpv cannot keep displaying its embedded cover-art video track.
         let _ = player.stop();
         if let Err(error) = player.configure_playback_languages(
-            &self.playback_settings.audio_language,
-            &self.playback_settings.subtitle_language,
-            self.playback_settings.subtitles_enabled,
+            &self.settings.audio_language,
+            &self.settings.subtitle_language,
+            self.settings.subtitles_enabled,
         ) {
             self.status_message = Some(format!("Sprach- und Untertiteleinstellungen konnten nicht angewendet werden: {error}"));
         }
@@ -1346,7 +1407,7 @@ impl MediaPlayerApp {
                             }
                         });
                         ui.menu_button("Einstellungen", |ui| {
-                            if ui.button("Wiedergabe und Oberfläche…").clicked() {
+                            if ui.button("Wiedergabe, Oberfläche und Explorer…").clicked() {
                                 self.settings_open = true;
                                 ui.close();
                             }
@@ -1403,6 +1464,8 @@ impl MediaPlayerApp {
     fn draw_app_windows(&mut self, ctx: &egui::Context) {
         let mut settings_open = self.settings_open;
         let mut playback_settings_changed = false;
+        let mut integration_changed = false;
+        let mut open_default_apps = false;
         egui::Window::new("Einstellungen")
             .open(&mut settings_open)
             .collapsible(false)
@@ -1414,7 +1477,7 @@ impl MediaPlayerApp {
                 ui.separator();
                 ui.heading("Wiedergabe");
                 ui.label("Bevorzugte Audiosprache");
-                playback_settings_changed |= ui.add(egui::TextEdit::singleline(&mut self.playback_settings.audio_language)
+                playback_settings_changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.audio_language)
                     .desired_width(220.0).hint_text("de,en,ja")).changed();
                 ui.label(egui::RichText::new("Sprachcodes, mehrere Einträge mit Komma trennen; Reihenfolge = Priorität.")
                     .size(12.0).color(theme::TEXT_MUTED));
@@ -1426,13 +1489,13 @@ impl MediaPlayerApp {
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         playback_settings_changed |= ui.add(egui::Checkbox::new(
-                            &mut self.playback_settings.subtitles_enabled,
+                            &mut self.settings.subtitles_enabled,
                             egui::RichText::new("Untertitel anzeigen").size(14.5).strong().color(theme::TEXT),
                         )).changed();
                     });
                 ui.label("Bevorzugte Untertitelsprache");
-                ui.add_enabled_ui(self.playback_settings.subtitles_enabled, |ui| {
-                    playback_settings_changed |= ui.add(egui::TextEdit::singleline(&mut self.playback_settings.subtitle_language)
+                ui.add_enabled_ui(self.settings.subtitles_enabled, |ui| {
+                    playback_settings_changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.subtitle_language)
                         .desired_width(220.0).hint_text("de,en"))
                         .changed();
                 });
@@ -1440,21 +1503,58 @@ impl MediaPlayerApp {
                     .size(12.0).color(theme::TEXT_MUTED));
                 ui.add_space(8.0);
                 ui.separator();
+                ui.heading("Explorer");
+                #[cfg(windows)]
+                {
+                    integration_changed |= ui.add(egui::Checkbox::new(
+                        &mut self.settings.explorer_open_with,
+                        "Im Explorer unter „Öffnen mit“ anbieten",
+                    )).changed();
+                    ui.label(egui::RichText::new("Trägt den MediaPlayer für die unterstützten Dateiendungen in das Menü „Öffnen mit“ ein.")
+                        .size(12.0).color(theme::TEXT_MUTED));
+                    ui.add_space(4.0);
+                    integration_changed |= ui.add(egui::Checkbox::new(
+                        &mut self.settings.default_player,
+                        "Als Standardplayer für Mediendateien einrichten",
+                    )).changed();
+                    ui.label(egui::RichText::new("Windows speichert die Standard-App je Dateiendung und verlangt dafür eine Bestätigung. Kennt Windows bereits eine andere Standard-App, muss die Auswahl in den Windows-Einstellungen erfolgen.")
+                        .size(12.0).color(theme::TEXT_MUTED));
+                    if ui.button("Windows-Standard-Apps öffnen…").clicked() {
+                        open_default_apps = true;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = &mut integration_changed;
+                    ui.label(egui::RichText::new("Die Explorer-Integration für „Öffnen mit“ und den Standardplayer ist nur unter Windows verfügbar.")
+                        .color(theme::TEXT_MUTED));
+                }
+                ui.add_space(8.0);
+                ui.separator();
                 ui.label(egui::RichText::new("Audio-CDs werden mit Vorlesen und Nachpufferung wiedergegeben, sofern libmpv CDDA unterstützt.")
                     .color(theme::TEXT_MUTED));
             });
         self.settings_open = settings_open;
         if playback_settings_changed {
-            save_playback_settings(&self.playback_settings);
+            save_settings(&self.settings, &self.association_backup);
             if let Some(player) = self.player.as_ref()
                 && let Err(error) = player.configure_playback_languages(
-                    &self.playback_settings.audio_language,
-                    &self.playback_settings.subtitle_language,
-                    self.playback_settings.subtitles_enabled,
+                    &self.settings.audio_language,
+                    &self.settings.subtitle_language,
+                    self.settings.subtitles_enabled,
                 )
             {
                 self.status_message = Some(format!("Wiedergabeeinstellungen konnten nicht angewendet werden: {error}"));
             }
+        }
+        if integration_changed {
+            save_settings(&self.settings, &self.association_backup);
+            self.sync_shell_integration(true);
+        }
+        if open_default_apps
+            && let Err(error) = shell::open_default_apps_settings()
+        {
+            self.status_message = Some(error);
         }
 
         if let Some(prompt) = self.duplicate_prompt.as_ref() {

@@ -5,9 +5,18 @@ mod cd;
 mod icons;
 mod platform;
 mod ripper;
+mod shell;
 mod theme;
 
 fn main() -> eframe::Result<()> {
+    // Dateien aus der Kommandozeile ("Öffnen mit", Standardplayer, Verknüpfungen)
+    // werden direkt in die Playlist übernommen und wiedergegeben.
+    let initial_files = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+
     let (window_size, window_position) = app::load_window_geometry();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("MediaPlayer")
@@ -25,6 +34,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "MediaPlayer",
         options,
-        Box::new(|cc| Ok(Box::new(app::MediaPlayerApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::MediaPlayerApp::new(cc, initial_files)))),
     )
 }

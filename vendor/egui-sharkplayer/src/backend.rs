@@ -131,6 +131,20 @@ pub struct MediaTrack {
     pub selected: bool,
 }
 
+/// Standard metadata tags of the currently loaded media.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaMetadata {
+    pub title:        Option<String>,
+    pub artist:       Option<String>,
+    pub album:        Option<String>,
+    pub album_artist: Option<String>,
+    pub date:         Option<String>,
+    pub genre:        Option<String>,
+    pub track:        Option<String>,
+    pub disc:         Option<String>,
+    pub composer:     Option<String>,
+}
+
 /// A DVD or Blu-ray title exposed by libmpv as an edition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscTitle {
@@ -291,6 +305,43 @@ impl PlayerState {
         /// Get the total duration of the current video in seconds.
         duration, "duration", OptionF64, |dur| dur.is_some_and(|dur| dur > 0.);
     );
+
+    fn metadata_tag(&self, key: &str) -> Result<Option<String>, BackendError> {
+        let value = match self
+            .mpv
+            .mpv
+            .get_property::<String>(&format!("metadata/by-key/{key}"))
+        {
+            Ok(value) => Some(value),
+            Err(libmpv2::Error::Raw(error))
+                if error == mpv_error::PropertyUnavailable || error == mpv_error::PropertyNotFound =>
+            {
+                None
+            }
+            Err(error) => return Err(BackendError::Mpv(error)),
+        };
+        Ok(value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()))
+    }
+
+    /// Get the standard metadata tags of the loaded media.
+    ///
+    /// Missing tags are returned as `None`; an `Err(_)` is returned when
+    /// libmpv cannot be queried.
+    pub fn media_metadata(&self) -> Result<MediaMetadata, BackendError> {
+        Ok(MediaMetadata {
+            title:        self.metadata_tag("title")?,
+            artist:       self.metadata_tag("artist")?,
+            album:        self.metadata_tag("album")?,
+            album_artist: self.metadata_tag("album_artist")?,
+            date:         self.metadata_tag("date")?,
+            genre:        self.metadata_tag("genre")?,
+            track:        self.metadata_tag("track")?,
+            disc:         self.metadata_tag("disc")?,
+            composer:     self.metadata_tag("composer")?,
+        })
+    }
 
     /// Get the dimensions of the loaded video.
     ///

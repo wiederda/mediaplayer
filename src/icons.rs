@@ -19,10 +19,6 @@ pub enum Icon {
     Previous,
     Next,
     Stop,
-    Shuffle,
-    Repeat,
-    Volume,
-    Fullscreen,
     Playlist,
     Plus,
     Folder,
@@ -35,7 +31,6 @@ pub struct IconButton {
     icon: Icon,
     size: Vec2,
     primary: bool,
-    enabled: bool,
     tooltip: &'static str,
 }
 
@@ -45,7 +40,6 @@ impl IconButton {
             icon,
             size: Vec2::splat(46.0),
             primary: false,
-            enabled: true,
             tooltip,
         }
     }
@@ -60,46 +54,21 @@ impl IconButton {
         self.primary = true;
         self
     }
-
-    pub fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
 }
 
 impl egui::Widget for IconButton {
     fn ui(self, ui: &mut Ui) -> Response {
-        let sense = if self.enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let (rect, response) = ui.allocate_exact_size(self.size, sense);
+        let (rect, response) = ui.allocate_exact_size(self.size, Sense::click());
 
         if ui.is_rect_visible(rect) {
-            let hovered = self.enabled && response.hovered();
-            let pressed = self.enabled && response.is_pointer_button_down_on();
+            let pressed = response.is_pointer_button_down_on();
             let t = ui
                 .ctx()
-                .animate_bool_with_time(response.id, hovered || pressed, 0.10);
+                .animate_bool_with_time(response.id, response.hovered() || pressed, 0.10);
 
             let corner = CornerRadius::same((rect.width().min(rect.height()) * 0.30) as u8);
 
-            let (base_fill, hover_fill, border, foreground) = if !self.enabled && self.primary {
-                (
-                    theme::ACCENT.gamma_multiply(0.40),
-                    theme::ACCENT.gamma_multiply(0.40),
-                    Stroke::NONE,
-                    Color32::WHITE.gamma_multiply(0.75),
-                )
-            } else if !self.enabled {
-                (
-                    theme::BG_CARD.gamma_multiply(0.55),
-                    theme::BG_CARD.gamma_multiply(0.55),
-                    Stroke::new(1.0_f32, theme::BORDER.gamma_multiply(0.55)),
-                    theme::TEXT_MUTED,
-                )
-            } else if self.primary {
+            let (base_fill, hover_fill, border, foreground) = if self.primary {
                 (
                     theme::ACCENT,
                     theme::ACCENT_HOVER,
@@ -115,7 +84,7 @@ impl egui::Widget for IconButton {
                 )
             };
 
-            let fill = if pressed && self.enabled {
+            let fill = if pressed {
                 hover_fill
             } else {
                 base_fill.lerp_to_gamma(hover_fill, t)
@@ -127,11 +96,7 @@ impl egui::Widget for IconButton {
             paint(ui.painter(), self.icon, icon_rect, foreground);
         }
 
-        if self.enabled {
-            response.on_hover_text(self.tooltip)
-        } else {
-            response.on_hover_text(format!("{} · noch nicht verfügbar", self.tooltip))
-        }
+        response.on_hover_text(self.tooltip)
     }
 }
 
@@ -363,113 +328,6 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
                 pos2(center.x + 0.12 * size, center.y),
             );
         }
-        Icon::Shuffle => {
-            let start_top = pos2(center.x - 0.40 * size, center.y - 0.24 * size);
-            let start_bottom = pos2(center.x - 0.40 * size, center.y + 0.24 * size);
-            let end_bottom = pos2(center.x + 0.24 * size, center.y + 0.24 * size);
-            let end_top = pos2(center.x + 0.24 * size, center.y - 0.24 * size);
-
-            let first = cubic(
-                start_top,
-                pos2(center.x - 0.10 * size, center.y - 0.24 * size),
-                pos2(center.x + 0.02 * size, center.y + 0.24 * size),
-                end_bottom,
-            );
-            let second = cubic(
-                start_bottom,
-                pos2(center.x - 0.10 * size, center.y + 0.24 * size),
-                pos2(center.x + 0.02 * size, center.y - 0.24 * size),
-                end_top,
-            );
-            painter.add(Shape::line(first, stroke));
-            painter.add(Shape::line(second, stroke));
-
-            arrow_head(
-                painter,
-                pos2(center.x + 0.42 * size, center.y + 0.24 * size),
-                vec2(1.0, 0.0),
-                0.22 * size,
-                color,
-            );
-            arrow_head(
-                painter,
-                pos2(center.x + 0.42 * size, center.y - 0.24 * size),
-                vec2(1.0, 0.0),
-                0.22 * size,
-                color,
-            );
-        }
-        Icon::Repeat => {
-            let radius = 0.31 * size;
-            let start = -1.0_f32;
-            let end = 4.0_f32;
-
-            let points: Vec<Pos2> = (0..=24)
-                .map(|step| {
-                    let angle = start + (end - start) * (step as f32 / 24.0);
-                    pos2(
-                        center.x + radius * angle.cos(),
-                        center.y + radius * angle.sin(),
-                    )
-                })
-                .collect();
-            painter.add(Shape::line(points, stroke));
-
-            let tangent = vec2(-end.sin(), end.cos());
-            let tip = pos2(center.x + radius * end.cos(), center.y + radius * end.sin())
-                + tangent * 0.05 * size;
-            arrow_head(painter, tip, tangent, 0.28 * size, color);
-        }
-        Icon::Volume => {
-            let body = Rect::from_min_max(
-                pos2(center.x - 0.34 * size, center.y - 0.10 * size),
-                pos2(center.x - 0.14 * size, center.y + 0.10 * size),
-            );
-            painter.rect_filled(body, round(0.03 * size), color);
-
-            painter.add(Shape::convex_polygon(
-                vec![
-                    pos2(center.x - 0.14 * size, center.y - 0.10 * size),
-                    pos2(center.x + 0.02 * size, center.y - 0.28 * size),
-                    pos2(center.x + 0.02 * size, center.y + 0.28 * size),
-                    pos2(center.x - 0.14 * size, center.y + 0.10 * size),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-
-            let arc_center = pos2(center.x + 0.02 * size, center.y);
-            for radius in [0.20_f32, 0.34] {
-                let points: Vec<Pos2> = (0..=16)
-                    .map(|step| {
-                        let angle = -0.78 + 1.56 * (step as f32 / 16.0);
-                        pos2(
-                            arc_center.x + radius * size * angle.cos(),
-                            arc_center.y + radius * size * angle.sin(),
-                        )
-                    })
-                    .collect();
-                painter.add(Shape::line(points, Stroke::new(stroke.width * 0.85, color)));
-            }
-        }
-        Icon::Fullscreen => {
-            let rect = Rect::from_center_size(center, Vec2::splat(0.72 * size));
-            let arm = 0.24 * size;
-            let (left, top, right, bottom) = (rect.left(), rect.top(), rect.right(), rect.bottom());
-
-            for (from, to) in [
-                (pos2(left, top + arm), pos2(left, top)),
-                (pos2(left, top), pos2(left + arm, top)),
-                (pos2(right - arm, top), pos2(right, top)),
-                (pos2(right, top), pos2(right, top + arm)),
-                (pos2(right, bottom - arm), pos2(right, bottom)),
-                (pos2(right, bottom), pos2(right - arm, bottom)),
-                (pos2(left + arm, bottom), pos2(left, bottom)),
-                (pos2(left, bottom), pos2(left, bottom - arm)),
-            ] {
-                painter.line_segment([from, to], stroke);
-            }
-        }
         Icon::Playlist => {
             for row in 0..3 {
                 let y = center.y + (row as f32 - 1.0) * 0.26 * size;
@@ -569,20 +427,6 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.add(Shape::line(points, Stroke::new(stroke.width * 0.7, color)));
         }
     }
-}
-
-fn arrow_head(painter: &Painter, tip: Pos2, direction: Vec2, size: f32, color: Color32) {
-    let direction = direction.normalized();
-    let normal = vec2(-direction.y, direction.x) * size * 0.5;
-    painter.add(Shape::convex_polygon(
-        vec![
-            tip,
-            tip - direction * size + normal,
-            tip - direction * size - normal,
-        ],
-        color,
-        Stroke::NONE,
-    ));
 }
 
 fn cubic(start: Pos2, control_a: Pos2, control_b: Pos2, end: Pos2) -> Vec<Pos2> {

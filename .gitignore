@@ -8,3 +8,5 @@ clippy.txt
 *.old
 _Feature.md
 Info.txt
+*.sh
+*.json

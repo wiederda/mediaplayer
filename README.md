@@ -5,7 +5,9 @@ Ein neuer MediaPlayer in Rust für Windows x64 und Linux x64.
 ## Aktueller Stand
 
 - Dunkles Grunddesign mit ein- und ausblendbarer Playlist-Seitenleiste
+- Eigenes Anwendungsicon für Fenster, Taskleiste und Explorer
 - Wiedergabe von Audio- und Videodateien über libmpv
+- Eingebettete Cover von Audiodateien in Originalgröße sowie MP3-Tags (Titel, Interpret, Album, Jahr, Genre, Track, Disc, Komponist)
 - DVD-Wiedergabe (ISO-Datei und optisches Laufwerk) mit Titel-, Kapitel-, Audio- und Untertitelauswahl
 - Audio-CD-Wiedergabe direkt vom optischen Laufwerk inklusive Trackliste und Track-Navigation
   - **Audio-CD-Auslesen**: eigenes Fenster "Audio-CD auslesen" – Erkennung der Audio-CD, CD-Text (Interpret, Album, Track), Trackliste mit Auswahlmöglichkeiten, Bitratenauswahl (192/256/320 kbit/s), Zielordnerauswahl, **CD auslesen**-Schaltfläche, Fortschrittsanzeige, Abbrechen.

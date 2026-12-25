@@ -1,5 +1,5 @@
 use eframe::egui;
-use egui_sharkplayer::{ChapterInfo, DiscTitle, MediaTrack, PlayerState, SharkPlayer};
+use egui_sharkplayer::{ChapterInfo, DiscTitle, MediaMetadata, MediaTrack, PlayerState, SharkPlayer};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,21 @@ impl MediaSource {
     fn is_disc(&self) -> bool {
         self.is_dvd() || self.is_bluray()
     }
+
+    fn is_audio_file(&self) -> bool {
+        matches!(self, Self::File(path) if !is_video_path(path))
+    }
+}
+
+fn is_video_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "mpeg" | "mpg" | "wmv" | "m4v" | "iso"
+    )
 }
 
 struct MediaFile {
@@ -73,8 +88,7 @@ impl MediaFile {
         match &self.source {
             MediaSource::OpticalAuto | MediaSource::DvdDrive { .. } | MediaSource::BluRayDrive { .. } => true,
             MediaSource::AudioCd { .. } => false,
-            MediaSource::File(path) => matches!(path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "avi" | "mov" | "webm" | "mpeg" | "mpg" | "wmv" | "m4v" | "iso"),
+            MediaSource::File(path) => is_video_path(path),
         }
     }
 
@@ -292,6 +306,7 @@ pub struct MediaPlayerApp {
     chapter_options: Vec<SelectionOption>,
     selected_chapter: Option<i64>,
     audio_cd_title: Option<String>,
+    metadata: MediaMetadata,
     last_disc_state_poll: std::time::Instant,
     cd_player: Option<cd::AudioCd>,
     cd_status: Option<cd::CdStatus>,
@@ -313,10 +328,11 @@ pub struct MediaPlayerApp {
     saved_window_position: Option<[f32; 2]>,
     last_window_resize: std::time::Instant,
     rip_window: Arc<Mutex<ripper::RipWindow>>,
+    incoming_files: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
 }
 
 impl MediaPlayerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_files: Vec<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_files: Vec<PathBuf>, incoming_files: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>) -> Self {
         theme::install(&cc.egui_ctx);
         crate::platform::enable_dark_titlebar(cc);
 
@@ -346,6 +362,7 @@ impl MediaPlayerApp {
             chapter_options: Vec::new(),
             selected_chapter: None,
             audio_cd_title: None,
+            metadata: MediaMetadata::default(),
             last_disc_state_poll: std::time::Instant::now(),
             cd_player: None,
             cd_status: None,
@@ -367,6 +384,7 @@ impl MediaPlayerApp {
             saved_window_position: window_position,
             last_window_resize: std::time::Instant::now(),
             rip_window: Arc::new(Mutex::new(ripper::RipWindow::new())),
+            incoming_files,
         };
         // Registrierung beim Start abgleichen, damit z. B. ein verschobener Programmordner aktualisiert wird.
         app.sync_shell_integration(false);
@@ -416,6 +434,30 @@ impl MediaPlayerApp {
         self.prepare_files(paths, false);
     }
 
+    fn open_external_files(&mut self, paths: Vec<PathBuf>) {
+        // Explorer may reopen a file that is already in the playlist. When the
+        // player is idle, select that existing row directly instead of showing
+        // the playlist's duplicate confirmation and leaving playback unchanged.
+        let idle = self.loaded_source.is_none() && !self.load_pending && self.cd_player.is_none();
+        if idle {
+            for path in &paths {
+                if !Self::is_media_file(path) { continue; }
+                let Some(identity) = Self::file_identity(path) else { continue; };
+                if let Some(index) = self.playlist.iter().position(|file| match &file.source {
+                    MediaSource::File(existing) => Self::file_identity(existing).as_deref() == Some(identity.as_str()),
+                    _ => false,
+                }) {
+                    self.selected = Some(index);
+                    self.direct_source = None;
+                    self.requested_source = None;
+                    self.status_message = Some("Datei erneut zum Abspielen geöffnet".into());
+                    return;
+                }
+            }
+        }
+        self.add_files(paths);
+    }
+
     fn prepare_files(&mut self, paths: Vec<PathBuf>, replace_playlist: bool) {
         let files = paths.into_iter()
             .filter(|path| Self::is_media_file(path))
@@ -444,6 +486,10 @@ impl MediaPlayerApp {
     }
 
     fn commit_files(&mut self, files: Vec<PathBuf>, add_duplicates: bool, replace_playlist: bool) {
+        let start_new_file = !replace_playlist
+            && self.loaded_source.is_none()
+            && !self.load_pending
+            && self.cd_player.is_none();
         if replace_playlist {
             if let Some(player) = self.player.as_ref() { let _ = player.stop(); }
             self.clear_playlist();
@@ -455,6 +501,7 @@ impl MediaPlayerApp {
         let mut seen = HashSet::new();
         let mut added = 0;
         let mut skipped = 0;
+        let mut first_added = None;
         for path in files {
             let key = Self::file_identity(&path).unwrap_or_else(|| path.to_string_lossy().into_owned());
             let duplicate = existing.contains(&key) || !seen.insert(key.clone());
@@ -462,11 +509,21 @@ impl MediaPlayerApp {
                 skipped += 1;
                 continue;
             }
+            let index = self.playlist.len();
             self.playlist.push(MediaFile { source: MediaSource::File(path) });
+            first_added.get_or_insert(index);
             added += 1;
             existing.insert(key);
         }
-        if self.selected.is_none() && !self.playlist.is_empty() { self.selected = Some(0); }
+        if start_new_file {
+            if let Some(index) = first_added {
+                self.selected = Some(index);
+                self.direct_source = None;
+                self.requested_source = None;
+            }
+        } else if self.selected.is_none() && !self.playlist.is_empty() {
+            self.selected = Some(0);
+        }
         self.status_message = Some(format!("{added} Datei(en) hinzugefügt; {skipped} Duplikat(e) übersprungen"));
     }
 
@@ -495,7 +552,10 @@ impl MediaPlayerApp {
         self.playlist.remove(index);
         self.selected = match self.selected {
             Some(selected) if selected > index => Some(selected - 1),
-            Some(selected) if selected == index => (!self.playlist.is_empty()).then_some(index.min(self.playlist.len() - 1)),
+            // Removing the current entry stops playback and clears the selection.
+            // Leaving a neighbouring row selected would make play_selected() start
+            // it automatically on the next UI frame (often the previous track).
+            Some(selected) if selected == index => None,
             selected => selected,
         };
         if self.playlist.is_empty() {
@@ -906,9 +966,13 @@ impl MediaPlayerApp {
             self.status_message = self.player_error.clone();
             return;
         };
-        // Explicitly unload the previous media before loading the next one so
-        // libmpv cannot keep displaying its embedded cover-art video track.
-        let _ = player.stop();
+        // Unload an audio file before switching to video so libmpv cannot keep
+        // displaying its embedded cover-art video track. For normal video loads,
+        // loadfile's replace mode already replaces the current media; stopping
+        // first would only tear down and recreate the decoder unnecessarily.
+        if self.loaded_source.as_ref().is_some_and(MediaSource::is_audio_file) {
+            let _ = player.stop();
+        }
         if let Err(error) = player.configure_playback_languages(
             &self.settings.audio_language,
             &self.settings.subtitle_language,
@@ -974,6 +1038,7 @@ impl MediaPlayerApp {
                 }
                 self.refresh_tracks();
                 self.refresh_disc_info();
+                self.refresh_metadata();
                 self.maybe_prompt_resume();
             }
             Err(error) => {
@@ -1028,6 +1093,12 @@ impl MediaPlayerApp {
                 self.status_message = Some(format!("Audio-CD-Status nicht lesbar: {error}"));
             }
         }
+    }
+
+    fn refresh_metadata(&mut self) {
+        self.metadata = self.player.as_ref()
+            .and_then(|player| player.media_metadata().ok())
+            .unwrap_or_default();
     }
 
     fn refresh_tracks(&mut self) {
@@ -1779,6 +1850,139 @@ impl MediaPlayerApp {
             });
     }
 
+    fn draw_audio_main(&mut self, ui: &mut egui::Ui) {
+        let metadata = self.metadata.clone();
+        let file_name = match self.loaded_source.as_ref() {
+            Some(MediaSource::File(path)) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            _ => String::new(),
+        };
+        let Some(player) = self.player.as_mut() else { return; };
+        let stop_requested = std::cell::Cell::new(false);
+        let cover_size = player.dimensions().ok().flatten().and_then(|(width, height)| {
+            let width = u32::try_from(width).ok()?;
+            let height = u32::try_from(height).ok()?;
+            (width > 0 && height > 0).then_some((width, height))
+        });
+        let aspect_ratio = player.aspect_ratio().ok().flatten().unwrap_or(16.0 / 9.0) as f32;
+
+        let available = ui.available_size();
+        let show_metadata = available.x >= 760.0;
+        let gap = 24.0;
+        let player_width = if show_metadata {
+            (available.x - gap - 300.0).min(available.x * 0.62).max(260.0)
+        } else {
+            available.x
+        };
+        let player_size = if player_width / aspect_ratio <= available.y {
+            egui::vec2(player_width, player_width / aspect_ratio)
+        } else {
+            egui::vec2(available.y * aspect_ratio, available.y)
+        };
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                player_size,
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let mut widget = SharkPlayer::new(player)
+                        .bar_height(48.0)
+                        .skip_seconds(10.0)
+                        .stop_requested(&stop_requested);
+                    // Eingebettetes Coverbild von Audiodateien in Originalgröße
+                    // statt hochskaliert anzeigen.
+                    if let Some((width, height)) = cover_size {
+                        widget = widget.max_video_size(width, height);
+                    }
+                    ui.add(widget);
+                },
+            );
+            if show_metadata {
+                let tags_width = (available.x - player_size.x - gap).clamp(0.0, 440.0);
+                ui.add_space(gap);
+                ui.vertical(|ui| {
+                    ui.add_space(8.0);
+                    Self::draw_metadata_card(ui, &metadata, &file_name, tags_width);
+                });
+            }
+        });
+        if stop_requested.get() { self.stop_playback(); }
+    }
+
+    fn draw_metadata_card(ui: &mut egui::Ui, metadata: &MediaMetadata, file_name: &str, width: f32) {
+        if width < 120.0 { return; }
+        egui::Frame::new()
+            .fill(theme::BG_CARD)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(egui::Margin::same(22))
+            .show(ui, |ui| {
+                ui.set_width(width);
+                ui.label(egui::RichText::new("MP3-TAGS").size(11.0).strong().color(theme::ACCENT));
+                ui.add_space(8.0);
+
+                if let Some(title) = &metadata.title {
+                    ui.label(egui::RichText::new(title).font(theme::heading_font(24.0)).color(theme::TEXT));
+                } else {
+                    ui.label(egui::RichText::new(file_name).font(theme::heading_font(21.0)).color(theme::TEXT));
+                }
+                if let Some(artist) = &metadata.artist {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(artist).size(17.0).color(theme::ACCENT_HOVER));
+                }
+
+                let rows = [
+                    ("Album", metadata.album.as_deref()),
+                    ("Album-Interpret", metadata.album_artist.as_deref()),
+                    ("Jahr", metadata.date.as_deref()),
+                    ("Genre", metadata.genre.as_deref()),
+                    ("Track", metadata.track.as_deref()),
+                    ("Disc", metadata.disc.as_deref()),
+                    ("Komponist", metadata.composer.as_deref()),
+                ]
+                .into_iter()
+                .filter_map(|(label, value)| {
+                    value
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(|value| (label, value))
+                })
+                .collect::<Vec<_>>();
+
+                if metadata.title.is_none() && metadata.artist.is_none() && rows.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Keine Tags in dieser Datei gefunden.").size(13.0).color(theme::TEXT_MUTED));
+                }
+                if !rows.is_empty() {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    egui::Grid::new("audio_metadata_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            for (label, value) in rows {
+                                ui.label(egui::RichText::new(label).size(13.0).color(theme::TEXT_MUTED));
+                                ui.add(egui::Label::new(egui::RichText::new(value).size(15.0).color(theme::TEXT)).wrap());
+                                ui.end_row();
+                            }
+                        });
+                }
+                if metadata.title.is_some() && !file_name.is_empty() {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Datei: {file_name}")).size(12.0).color(theme::TEXT_MUTED),
+                        ).wrap(),
+                    );
+                }
+            });
+    }
+
     fn draw_main(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_APP).inner_margin(egui::Margin::same(24)))
@@ -1786,9 +1990,16 @@ impl MediaPlayerApp {
                 if self.cd_player.is_some() {
                     self.draw_cd_player(ui);
                 } else if self.loaded_source.is_some() {
-                    if let Some(player) = self.player.as_mut() {
+                    if self.loaded_source.as_ref().is_some_and(MediaSource::is_audio_file) {
+                        self.draw_audio_main(ui);
+                    } else if let Some(player) = self.player.as_mut() {
                         let stop_requested = std::cell::Cell::new(false);
-                        let response = ui.add(SharkPlayer::new(player).bar_height(48.0).skip_seconds(10.0).stop_requested(&stop_requested));
+                        let response = ui.add(
+                            SharkPlayer::new(player)
+                                .bar_height(48.0)
+                                .skip_seconds(10.0)
+                                .stop_requested(&stop_requested),
+                        );
                         if self.loaded_source.as_ref().is_some_and(MediaSource::is_disc) {
                             Self::forward_dvd_pointer(ui.ctx(), response.rect, player);
                         }
@@ -1997,6 +2208,14 @@ impl eframe::App for MediaPlayerApp {
         let ctx = ui.ctx().clone();
         self.save_window_size_if_due(&ctx);
         self.handle_dropped_files(&ctx);
+        if let Some(receiver) = &self.incoming_files {
+            let mut paths = Vec::new();
+            while let Ok(files) = receiver.try_recv() { paths.extend(files); }
+            if !paths.is_empty() {
+                self.open_external_files(paths);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         self.play_selected();
         self.poll_load_status(&ctx);
         self.poll_cd_status(&ctx);

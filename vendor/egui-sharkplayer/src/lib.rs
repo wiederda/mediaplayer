@@ -139,5 +139,5 @@
 mod backend;
 mod widget;
 
-pub use backend::{BackendError, ChapterInfo, DiscTitle, MediaTrack, PlayerState};
+pub use backend::{BackendError, ChapterInfo, DiscTitle, MediaMetadata, MediaTrack, PlayerState};
 pub use widget::{ControlsIconProvider, DefaultControlsIconProvider, Keybinds, SharkPlayer, Sizing};

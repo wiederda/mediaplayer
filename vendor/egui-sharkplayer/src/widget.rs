@@ -187,6 +187,7 @@ pub struct SharkPlayer<'a, P: ControlsIconProvider = DefaultControlsIconProvider
     stop_requested:     Option<&'a std::cell::Cell<bool>>,
     icons:              P,
     sizing:             Option<Sizing>,
+    max_video_size:     Option<(u32, u32)>,
     bar_height:         f32,
     default_info_width: f32,
     skip_seconds:       f64,
@@ -215,6 +216,7 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
             stop_requested: None,
             icons,
             sizing: None,
+            max_video_size: None,
             bar_height: 40.0,
             default_info_width: 369.,
             skip_seconds: 10.0,
@@ -249,6 +251,15 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
     #[inline]
     pub fn sizing(mut self, sizing: Sizing) -> Self {
         self.sizing = Some(sizing);
+        self
+    }
+
+    /// The video frame is never scaled up beyond this size in physical pixels
+    /// and is centered in the player area. Useful for embedded cover art that
+    /// should be displayed at its original resolution.
+    #[inline]
+    pub fn max_video_size(mut self, width: u32, height: u32) -> Self {
+        self.max_video_size = Some((width, height));
         self
     }
 
@@ -312,15 +323,48 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
         }
     }
 
-    #[expect(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     fn player_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let ppp = ui.ctx().pixels_per_point();
-        let size = FramebufferSize {
-            width:  (rect.width() * ppp).floor() as i32,
-            height: (rect.height() * ppp).floor() as i32,
+        let (frame_size, display_rect) = if let Some((max_width, max_height)) = self.max_video_size {
+            // Cover art or small videos are shown at their original pixel size
+            // (centered) instead of being scaled up to fill the player area.
+            let max_width = f64::from(max_width.max(1));
+            let max_height = f64::from(max_height.max(1));
+            let ppp_f = f64::from(ppp);
+            let available_width = f64::from(rect.width()) * ppp_f;
+            let available_height = f64::from(rect.height()) * ppp_f;
+            let scale = (available_width / max_width)
+                .min(available_height / max_height)
+                .min(1.0);
+            let width = (max_width * scale).floor().max(1.0);
+            let height = (max_height * scale).floor().max(1.0);
+            let size = egui::vec2((width / ppp_f) as f32, (height / ppp_f) as f32);
+            let display_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    ((rect.center().x - size.x * 0.5) * ppp).round() / ppp,
+                    ((rect.center().y - size.y * 0.5) * ppp).round() / ppp,
+                ),
+                size,
+            );
+            (
+                FramebufferSize {
+                    width:  width as i32,
+                    height: height as i32,
+                },
+                display_rect,
+            )
+        } else {
+            (
+                FramebufferSize {
+                    width:  (rect.width() * ppp).floor() as i32,
+                    height: (rect.height() * ppp).floor() as i32,
+                },
+                rect,
+            )
         };
 
-        let rendered_frame = match self.backend.render_frame(ui.ctx(), size) {
+        let rendered_frame = match self.backend.render_frame(ui.ctx(), frame_size) {
             Ok(res) => res,
             Err(e) => {
                 (self.on_error)(Error::new(e, ErrorCause::GetFramebuffer));
@@ -335,11 +379,11 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
 
                 let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                     let gl = painter.gl();
-                    paint(gl, rect, fb, fb_size, &info);
+                    paint(gl, display_rect, fb, fb_size, &info);
                 });
 
                 ui.painter().add(egui::PaintCallback {
-                    rect,
+                    rect: display_rect,
                     callback: Arc::new(cb),
                 });
             }
@@ -352,7 +396,7 @@ impl<'a, P: ControlsIconProvider> SharkPlayer<'a, P> {
                     egui::pos2(0.0, 1.0), // Flipped Y
                     egui::pos2(1.0, 0.0),
                 );
-                ui.painter().image(texture_id, rect, uv, egui::Color32::WHITE);
+                ui.painter().image(texture_id, display_rect, uv, egui::Color32::WHITE);
             }
         }
     }

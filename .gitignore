@@ -10,3 +10,4 @@ _Feature.md
 Info.txt
 *.sh
 *.json
+rustbuilder.toml

@@ -8,6 +8,22 @@ fn main() {
         return;
     }
 
+    // Beim Build/Release durch RustBuilder liefert dessen `.res`-Datei
+    // VersionInfo und Icon. Eigene winresource-Ressourcen würden sonst zu
+    // CVT1100 (doppelte Ressource) führen.
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let linked_resource = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+        .map(|flags| {
+            flags.split('\x1f').any(|part| {
+                part.strip_prefix("link-arg=")
+                    .is_some_and(|arg| arg.to_ascii_lowercase().ends_with(".res"))
+            })
+        })
+        .unwrap_or(false);
+    if linked_resource {
+        return;
+    }
+
     let manifest_dir = std::path::PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR fehlt"),
     );
